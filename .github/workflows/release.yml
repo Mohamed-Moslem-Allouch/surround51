@@ -1,11 +1,12 @@
 name: CI & Release
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag (e.g. v0.2.1) to package and publish"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -35,10 +36,10 @@ jobs:
         run: cargo build --locked --release
 
       - name: Package ZIP and SHA-256 checksums
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: ${{ inputs.tag != '' }}
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = "${{ inputs.tag }}"
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item target\release\surround51.exe dist\Surround51.exe
           Copy-Item target\release\surround51_apo.dll dist\surround51_apo.dll
@@ -52,11 +53,12 @@ jobs:
           $hashes | Out-File -FilePath dist\SHA256SUMS.txt -Encoding ascii
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: ${{ inputs.tag != '' }}
         uses: softprops/action-gh-release@v2
         with:
-          name: "Surround 5.1 ${{ github.ref_name }}"
+          tag_name: ${{ inputs.tag }}
+          name: "Surround 5.1 ${{ inputs.tag }}"
           generate_release_notes: true
           files: |
-            dist/Surround51-${{ github.ref_name }}-windows-x86_64.zip
+            dist/Surround51-${{ inputs.tag }}-windows-x86_64.zip
             dist/SHA256SUMS.txt
