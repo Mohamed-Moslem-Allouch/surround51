@@ -1,7 +1,7 @@
 //! Lock-free shared-memory IPC between `Surround51.exe` (user session) and
 //! `surround51_apo.dll` (running inside Windows' `audiodg.exe` as `LOCAL SERVICE`).
 //!
-//! Uses a 64-byte file-backed memory map at `C:\ProgramData\Surround51\live_state.bin`
+//! Uses a 128-byte file-backed memory map at `C:\ProgramData\Surround51\live_state.bin`
 //! so both processes share the exact same physical RAM page with zero syscalls on
 //! the real-time audio thread, and settings survive reboots before user logon.
 
@@ -29,7 +29,8 @@ pub const PROGRAM_DATA_DIR: &str = r"C:\ProgramData\Surround51";
 pub const SHARED_STATE_PATH: &str = r"C:\ProgramData\Surround51\live_state.bin";
 
 pub const STATE_MAGIC: u32 = 0x5355_5235; // "SUR5"
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
+pub const SHARED_MAP_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -57,6 +58,10 @@ pub struct DspSnapshot {
     pub lfe_gain: f32,
     pub surround_gain: f32,
     pub lfe_crossover_hz: f32,
+    /// Constant-power Mid/Side front width in Surround Matrix mode (0.0 = tight center, 1.0 = wide front).
+    pub center_width: f32,
+    /// When true, applies matching 2nd-order Butterworth HPFs at `lfe_crossover_hz` to satellite speakers.
+    pub bass_management: bool,
 }
 
 impl Default for DspSnapshot {
@@ -68,11 +73,13 @@ impl Default for DspSnapshot {
             lfe_gain: 1.00,
             surround_gain: 1.00,
             lfe_crossover_hz: 90.0,
+            center_width: 0.50,
+            bass_management: false,
         }
     }
 }
 
-/// Fixed 64-byte atomic layout mapped directly into both `Surround51.exe` and `audiodg.exe`.
+/// Fixed 128-byte atomic layout mapped directly into both `Surround51.exe` and `audiodg.exe`.
 #[repr(C, align(64))]
 pub struct SharedStateLayout {
     pub magic: AtomicU32,
@@ -92,7 +99,14 @@ pub struct SharedStateLayout {
     pub apo_lock_count: AtomicU32,
     pub apo_locked_channels: AtomicU32,
     pub apo_process_calls: AtomicU32,
+    // v2 DSP parameters and live status.
+    pub center_width_bits: AtomicU32,
+    pub bass_management: AtomicU32,
+    pub apo_true_51_active: AtomicU32,
+    pub _reserved: [AtomicU32; 13],
 }
+
+const _: () = assert!(std::mem::size_of::<SharedStateLayout>() == SHARED_MAP_BYTES);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ApoTelemetry {
@@ -104,9 +118,8 @@ pub struct ApoTelemetry {
     pub lock_count: u32,
     pub locked_channels: u32,
     pub process_calls: u32,
+    pub true_51_active: bool,
 }
-
-const _: () = assert!(std::mem::size_of::<SharedStateLayout>() == 64);
 
 impl SharedStateLayout {
     pub fn write(&self, snap: &DspSnapshot) {
@@ -122,9 +135,15 @@ impl SharedStateLayout {
             Ordering::Relaxed,
         );
         self.lfe_crossover_hz_bits.store(
-            snap.lfe_crossover_hz.clamp(60.0, 150.0).to_bits(),
+            snap.lfe_crossover_hz.clamp(40.0, 200.0).to_bits(),
             Ordering::Relaxed,
         );
+        self.center_width_bits.store(
+            snap.center_width.clamp(0.0, 1.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.bass_management
+            .store(u32::from(snap.bass_management), Ordering::Relaxed);
         self.version.store(STATE_VERSION, Ordering::Relaxed);
         self.magic.store(STATE_MAGIC, Ordering::Release);
     }
@@ -134,6 +153,15 @@ impl SharedStateLayout {
         if self.magic.load(Ordering::Acquire) != STATE_MAGIC {
             return DspSnapshot::default();
         }
+        let ver = self.version.load(Ordering::Relaxed);
+        let (center_width, bass_management) = if ver >= 2 {
+            (
+                f32::from_bits(self.center_width_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+                self.bass_management.load(Ordering::Relaxed) != 0,
+            )
+        } else {
+            (0.50, false)
+        };
         DspSnapshot {
             enabled: self.enabled.load(Ordering::Relaxed) != 0,
             mode: ModeCode::from_u32(self.mode.load(Ordering::Relaxed)),
@@ -143,7 +171,9 @@ impl SharedStateLayout {
             surround_gain: f32::from_bits(self.surround_gain_bits.load(Ordering::Relaxed))
                 .clamp(0.0, 1.5),
             lfe_crossover_hz: f32::from_bits(self.lfe_crossover_hz_bits.load(Ordering::Relaxed))
-                .clamp(60.0, 150.0),
+                .clamp(40.0, 200.0),
+            center_width,
+            bass_management,
         }
     }
 
@@ -158,6 +188,7 @@ impl SharedStateLayout {
             lock_count: self.apo_lock_count.load(Ordering::Relaxed),
             locked_channels: self.apo_locked_channels.load(Ordering::Relaxed),
             process_calls: self.apo_process_calls.load(Ordering::Relaxed),
+            true_51_active: self.apo_true_51_active.load(Ordering::Relaxed) != 0,
         }
     }
 }
@@ -179,6 +210,7 @@ impl MappedState {
     /// Opens the shared state file read/write (or read-only fallback) inside `audiodg.exe`.
     pub fn open_for_apo(path: &str) -> Option<Self> {
         let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let map_len = SHARED_MAP_BYTES as u32;
         unsafe {
             if let Ok(file) = CreateFileW(
                 PCWSTR(wide.as_ptr()),
@@ -190,9 +222,9 @@ impl MappedState {
                 None,
             ) {
                 if let Ok(mapping) =
-                    CreateFileMappingW(file, None, PAGE_READWRITE, 0, 64, PCWSTR::null())
+                    CreateFileMappingW(file, None, PAGE_READWRITE, 0, map_len, PCWSTR::null())
                 {
-                    let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 64);
+                    let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, SHARED_MAP_BYTES);
                     if !view.Value.is_null() {
                         return Some(Self {
                             file,
@@ -212,6 +244,7 @@ impl MappedState {
     /// Opens the shared state file read-only.
     pub fn open_readonly(path: &str) -> Option<Self> {
         let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let map_len = SHARED_MAP_BYTES as u32;
         unsafe {
             let file = CreateFileW(
                 PCWSTR(wide.as_ptr()),
@@ -224,13 +257,13 @@ impl MappedState {
             )
             .ok()?;
 
-            let mapping = CreateFileMappingW(file, None, PAGE_READONLY, 0, 64, PCWSTR::null());
+            let mapping = CreateFileMappingW(file, None, PAGE_READONLY, 0, map_len, PCWSTR::null());
             let Ok(mapping) = mapping else {
                 let _ = CloseHandle(file);
                 return None;
             };
 
-            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 64);
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, SHARED_MAP_BYTES);
             if view.Value.is_null() {
                 let _ = CloseHandle(mapping);
                 let _ = CloseHandle(file);
@@ -252,8 +285,8 @@ impl MappedState {
             let _ = std::fs::create_dir_all(parent);
         }
         let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let map_len = SHARED_MAP_BYTES as u32;
         unsafe {
-            // Try opening existing first so we preserve the underlying file object shared with audiodg.exe.
             let file = CreateFileW(
                 PCWSTR(wide.as_ptr()),
                 GENERIC_READ.0 | GENERIC_WRITE.0,
@@ -276,13 +309,14 @@ impl MappedState {
             })
             .ok()?;
 
-            let mapping = CreateFileMappingW(file, None, PAGE_READWRITE, 0, 64, PCWSTR::null());
+            let mapping =
+                CreateFileMappingW(file, None, PAGE_READWRITE, 0, map_len, PCWSTR::null());
             let Ok(mapping) = mapping else {
                 let _ = CloseHandle(file);
                 return None;
             };
 
-            let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 64);
+            let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, SHARED_MAP_BYTES);
             if view.Value.is_null() {
                 let _ = CloseHandle(mapping);
                 let _ = CloseHandle(file);
@@ -302,7 +336,7 @@ impl MappedState {
 
     #[inline]
     pub fn layout(&self) -> &SharedStateLayout {
-        // SAFETY: `view.Value` is a non-null 64-byte page-aligned mapping of `SharedStateLayout`.
+        // SAFETY: `view.Value` is a non-null 128-byte page-aligned mapping of `SharedStateLayout`.
         unsafe { &*(self.view.Value as *const SharedStateLayout) }
     }
 

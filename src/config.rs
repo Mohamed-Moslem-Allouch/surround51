@@ -10,9 +10,9 @@ use surround51_apo::shared::{DspSnapshot, ModeCode};
 pub enum UpmixMode {
     /// Mirrors Front L/R cleanly to Rear/Surround L/R, adds Center, and low-passes LFE.
     AllChannelStereo = 0,
-    /// Matrix surround: vocal Center extraction, high-passed delayed ambient rears, low-passed LFE.
+    /// Constant-power Mid/Side matrix with adjustable center width and all-pass rear decorrelation.
     SurroundMatrix = 1,
-    /// Passes discrete 5.1 audio untouched when detected; otherwise applies All-Channel Stereo.
+    /// Passes discrete 5.1/7.1 audio untouched when detected; otherwise applies All-Channel Stereo.
     Auto = 2,
 }
 
@@ -21,20 +21,20 @@ impl UpmixMode {
         match self {
             Self::AllChannelStereo => "All-Channel Stereo",
             Self::SurroundMatrix => "Surround Matrix",
-            Self::Auto => "Auto 5.1",
+            Self::Auto => "Auto 5.1 / 7.1",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
             Self::AllChannelStereo => {
-                "Mirrors stereo cleanly across front and rear speakers with a centered vocal channel and subwoofer crossover."
+                "Mirrors stereo cleanly across all front and surround speakers with a centered vocal channel and subwoofer crossover."
             }
             Self::SurroundMatrix => {
-                "Extracts vocals to Center, routes ambient stereo difference to Surround L/R with a 12 ms delay, and feeds bass to LFE."
+                "Constant-power Mid/Side matrix with adjustable center width, asymmetric all-pass rear decorrelation, and LFE crossover."
             }
             Self::Auto => {
-                "Passes true discrete 5.1 games, movies, and music straight through, and fills stereo apps with All-Channel Stereo."
+                "Passes true discrete 5.1/7.1 movies, games, and music straight through, and switches cleanly to All-Channel Stereo for 2.0 apps."
             }
         }
     }
@@ -61,6 +61,14 @@ pub struct AppConfig {
     pub surround_gain: f32,
     /// Subwoofer low-pass crossover frequency in Hz (60.0..=150.0, default 90.0).
     pub lfe_crossover_hz: f32,
+    /// Constant-power Mid/Side front width in Surround Matrix mode (0.0..=1.0, default 0.50).
+    pub center_width: f32,
+    /// High-pass filter satellites at the LFE crossover frequency to prevent low-end distortion.
+    pub bass_management: bool,
+    /// User-chosen multi-channel endpoint when multiple 5.1/7.1 devices are present.
+    pub selected_endpoint_id: Option<String>,
+    /// Endpoint where the APO was last installed (used to detect Windows Update resets).
+    pub installed_endpoint_id: Option<String>,
     /// Start minimized in the system tray when Windows boots.
     pub launch_at_startup: bool,
     /// Hide to system tray instead of exiting when closing the window.
@@ -76,6 +84,10 @@ impl Default for AppConfig {
             lfe_gain: 1.00,
             surround_gain: 1.00,
             lfe_crossover_hz: 90.0,
+            center_width: 0.50,
+            bass_management: false,
+            selected_endpoint_id: None,
+            installed_endpoint_id: None,
             launch_at_startup: true,
             close_to_tray: true,
         }
@@ -116,7 +128,8 @@ impl AppConfig {
         self.center_gain = self.center_gain.clamp(0.0, 1.5);
         self.lfe_gain = self.lfe_gain.clamp(0.0, 1.5);
         self.surround_gain = self.surround_gain.clamp(0.0, 1.5);
-        self.lfe_crossover_hz = self.lfe_crossover_hz.clamp(60.0, 150.0);
+        self.lfe_crossover_hz = self.lfe_crossover_hz.clamp(40.0, 200.0);
+        self.center_width = self.center_width.clamp(0.0, 1.0);
         self
     }
 
@@ -126,6 +139,8 @@ impl AppConfig {
         self.lfe_gain = d.lfe_gain;
         self.surround_gain = d.surround_gain;
         self.lfe_crossover_hz = d.lfe_crossover_hz;
+        self.center_width = d.center_width;
+        self.bass_management = d.bass_management;
     }
 
     pub fn to_snapshot(&self) -> DspSnapshot {
@@ -136,6 +151,8 @@ impl AppConfig {
             lfe_gain: self.lfe_gain,
             surround_gain: self.surround_gain,
             lfe_crossover_hz: self.lfe_crossover_hz,
+            center_width: self.center_width,
+            bass_management: self.bass_management,
         }
     }
 }

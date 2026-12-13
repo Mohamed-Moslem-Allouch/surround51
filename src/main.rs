@@ -23,14 +23,22 @@ fn main() -> Result<()> {
             .map(String::as_str)
             .unwrap_or_default();
         let cfg = config::AppConfig::load();
-        return apo_install::install_on_endpoint(endpoint, &cfg.to_snapshot());
+        if let Err(e) = apo_install::install_on_endpoint(endpoint, &cfg.to_snapshot()) {
+            apo_install::record_install_error(&e);
+            return Err(e);
+        }
+        return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--uninstall-apo") {
         let endpoint = args
             .get(pos + 1)
             .map(String::as_str)
             .unwrap_or_default();
-        return apo_install::uninstall_from_endpoint(endpoint);
+        if let Err(e) = apo_install::uninstall_from_endpoint(endpoint) {
+            apo_install::record_install_error(&e);
+            return Err(e);
+        }
+        return Ok(());
     }
 
     let Some(_instance_guard) = startup::SingleInstance::acquire() else {

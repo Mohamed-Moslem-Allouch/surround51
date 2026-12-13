@@ -41,6 +41,41 @@ const COMPOSITE_MFX_VALUE: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14";
 /// `PKEY_CompositeFX_EndpointEffectClsid` (`{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15` — cleaned up on upgrade/uninstall).
 const COMPOSITE_EFX_VALUE: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15";
 const BACKUP_FILE: &str = r"C:\ProgramData\Surround51\backup.json";
+const INSTALL_ERROR_FILE: &str = r"C:\ProgramData\Surround51\last_install_error.txt";
+const OLD_DLL_PATH: &str = r"C:\Program Files\Surround51\surround51_apo.old.dll";
+
+/// Returns `true` when the local `surround51_apo.dll` beside `Surround51.exe` differs
+/// from the installed copy in `C:\Program Files\Surround51\surround51_apo.dll`.
+pub fn is_dll_update_available() -> bool {
+    let Ok(src) = locate_source_dll() else {
+        return false;
+    };
+    if src == Path::new(INSTALLED_DLL_PATH) {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (std::fs::metadata(&src), std::fs::metadata(INSTALLED_DLL_PATH)) else {
+        return false;
+    };
+    if a.len() != b.len() {
+        return true;
+    }
+    match (a.modified(), b.modified()) {
+        (Ok(ta), Ok(tb)) => ta > tb,
+        _ => false,
+    }
+}
+
+pub fn take_last_install_error() -> Option<String> {
+    let txt = std::fs::read_to_string(INSTALL_ERROR_FILE).ok()?;
+    let _ = std::fs::remove_file(INSTALL_ERROR_FILE);
+    let trimmed = txt.trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+pub fn record_install_error(err: &anyhow::Error) {
+    let _ = std::fs::create_dir_all(PROGRAM_DATA_DIR);
+    let _ = std::fs::write(INSTALL_ERROR_FILE, format!("{err:#}"));
+}
 
 #[derive(Serialize, Deserialize)]
 struct FxBackup {
@@ -108,8 +143,9 @@ pub fn install_on_endpoint(endpoint_id: &str, initial: &DspSnapshot) -> Result<(
     std::fs::create_dir_all(PROGRAM_DATA_DIR)
         .with_context(|| format!("Failed to create {PROGRAM_DATA_DIR}"))?;
 
-    // Clear any stale diagnostic trace and initialize shared-memory state file before audiodg.exe loads our DLL.
+    // Clear any stale diagnostic/error files and initialize 128-byte shared-memory state file.
     let _ = std::fs::remove_file(r"C:\ProgramData\Surround51\apo_diag.txt");
+    let _ = std::fs::remove_file(INSTALL_ERROR_FILE);
     let _mapped = MappedState::open_or_create_writable(SHARED_STATE_PATH, initial)
         .context("Failed to initialize shared state file")?;
     drop(_mapped);
@@ -118,9 +154,15 @@ pub fn install_on_endpoint(endpoint_id: &str, initial: &DspSnapshot) -> Result<(
     run_icacls(PROGRAM_DATA_DIR, &["*S-1-5-32-545:(OI)(CI)(M)", "*S-1-5-19:(OI)(CI)(M)"])?;
     run_icacls(SHARED_STATE_PATH, &["*S-1-5-32-545:(M)", "*S-1-5-19:(M)"])?;
 
-    // Copy DLL to Program Files (stop Audiosrv first if replacing a locked DLL).
+    // Replace DLL safely: Windows allows renaming a DLL even while audiodg.exe still maps it.
+    let _ = std::fs::remove_file(OLD_DLL_PATH);
+    if Path::new(INSTALLED_DLL_PATH).exists() {
+        let _ = std::fs::rename(INSTALLED_DLL_PATH, OLD_DLL_PATH);
+    }
     if std::fs::copy(&source_dll, INSTALLED_DLL_PATH).is_err() {
         let _ = stop_audiosrv();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let _ = std::fs::rename(INSTALLED_DLL_PATH, OLD_DLL_PATH);
         std::fs::copy(&source_dll, INSTALLED_DLL_PATH).with_context(|| {
             format!(
                 "Failed to copy {} to {INSTALLED_DLL_PATH}",
@@ -140,9 +182,14 @@ pub fn install_on_endpoint(endpoint_id: &str, initial: &DspSnapshot) -> Result<(
     // Register Windows Audio Engine APO metadata.
     let apo_key = format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{APO_CLSID_STR}");
     write_reg_sz(HKEY_LOCAL_MACHINE, &apo_key, "FriendlyName", "Surround 5.1 Audio Engine")?;
-    write_reg_sz(HKEY_LOCAL_MACHINE, &apo_key, "Copyright", "Surround 5.1")?;
-    write_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MajorVersion", 1)?;
-    write_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinorVersion", 0)?;
+    write_reg_sz(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "Copyright",
+        "Copyright (c) 2026 Mohamed-Moslem-Allouch",
+    )?;
+    write_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MajorVersion", 0)?;
+    write_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinorVersion", 2)?;
     // APO_FLAG_INPLACE | SAMPLESPERFRAME_MUST_MATCH | FRAMESPERSECOND_MUST_MATCH | BITSPERSAMPLE_MUST_MATCH
     write_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "Flags", 15)?;
     write_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinInputConnections", 1)?;
@@ -189,12 +236,13 @@ pub fn install_on_endpoint(endpoint_id: &str, initial: &DspSnapshot) -> Result<(
         }
     }
 
-    if !current.iter().any(|s| s.eq_ignore_ascii_case(APO_CLSID_STR)) {
-        current.push(APO_CLSID_STR.to_owned());
-        write_multi_sz(HKEY_LOCAL_MACHINE, &fx_subkey, COMPOSITE_MFX_VALUE, &current)?;
-    }
+    // Place Surround 5.1 first in MFX so Auto 5.1 sees raw Windows mixer channels before vendor MFX dither.
+    current.retain(|s| !s.eq_ignore_ascii_case(APO_CLSID_STR));
+    current.insert(0, APO_CLSID_STR.to_owned());
+    write_multi_sz(HKEY_LOCAL_MACHINE, &fx_subkey, COMPOSITE_MFX_VALUE, &current)?;
 
     restart_audiosrv()?;
+    let _ = std::fs::remove_file(OLD_DLL_PATH);
     Ok(())
 }
 

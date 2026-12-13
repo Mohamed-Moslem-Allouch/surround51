@@ -1,7 +1,7 @@
-//! ytm-rs-styled dark glass UI for Surround 5.1: warm obsidian canvas (#0C0A0E),
+//! ytm-rs-styled dark glass UI for Surround 5.1 / 7.1: warm obsidian canvas (#0C0A0E),
 //! crimson accent (#FF3048), Segoe UI typography, hand-painted animated pill switches,
-//! slim sliders with double-click reset, vertical 6-channel visualizer, and built-in
-//! 1-click native Windows APO installation (zero external software).
+//! slim sliders with double-click reset, dynamic 6- or 8-channel vertical visualizer,
+//! multi-device support, and Windows Update resilience.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use egui::{
     Layout, Margin, Rect, Response, Sense, Stroke, StrokeKind, Ui, ViewportCommand, pos2, vec2,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use surround51_apo::shared::{MappedState, SHARED_STATE_PATH};
+use surround51_apo::shared::{ApoTelemetry, MappedState, SHARED_STATE_PATH};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
@@ -78,8 +78,8 @@ pub struct SurroundApp {
     quitting: bool,
     action_error: Option<String>,
     startup_error: Option<String>,
-    smooth_peaks: [f32; 6],
-    peak_hold: [f32; 6],
+    smooth_peaks: [f32; 8],
+    peak_hold: [f32; 8],
 }
 
 impl SurroundApp {
@@ -105,7 +105,7 @@ impl SurroundApp {
 
         let snap = config.to_snapshot();
         let shared = MappedState::open_or_create_writable(SHARED_STATE_PATH, &snap);
-        let monitor = SpeakerMonitor::start(!start_minimized);
+        let monitor = SpeakerMonitor::start(!start_minimized, config.selected_endpoint_id.clone());
 
         let wake_ctx = cc.egui_ctx.clone();
         let tray = match TrayController::new(
@@ -131,8 +131,8 @@ impl SurroundApp {
             quitting: false,
             action_error: None,
             startup_error,
-            smooth_peaks: [0.0; 6],
-            peak_hold: [0.0; 6],
+            smooth_peaks: [0.0; 8],
+            peak_hold: [0.0; 8],
         }
     }
 
@@ -245,6 +245,21 @@ impl eframe::App for SurroundApp {
             self.push_shared_state();
         }
 
+        // Surface any error written by the elevated installer helper.
+        if let Some(err) = apo_install::take_last_install_error() {
+            self.action_error = Some(err);
+        }
+
+        // Remember when the APO is confirmed installed so we can detect future Windows Update resets.
+        let state = self.monitor.state();
+        if let Some(sp) = &state.speaker
+            && sp.driver_installed
+            && self.config.installed_endpoint_id.as_deref() != Some(sp.id.as_str())
+        {
+            self.config.installed_endpoint_id = Some(sp.id.clone());
+            self.config.save();
+        }
+
         if self.start_hidden_pending {
             self.start_hidden_pending = false;
             self.hide_window(ctx);
@@ -270,6 +285,11 @@ impl eframe::App for SurroundApp {
         let ctx = ui.ctx().clone();
         let state = self.monitor.state();
         let raw_peaks = self.monitor.peaks();
+        let telem = self
+            .shared
+            .as_ref()
+            .map(MappedState::telemetry)
+            .unwrap_or_default();
 
         for ((smooth, hold), &target) in self
             .smooth_peaks
@@ -300,20 +320,24 @@ impl eframe::App for SurroundApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.draw_header(ui, &state);
-                        ui.add_space(14.0);
+                        self.draw_header(ui, &state, telem);
+                        ui.add_space(12.0);
 
-                        if self.draw_driver_banner(ui, &state) {
-                            ui.add_space(16.0);
+                        if self.draw_multi_device_picker(ui, &state) {
+                            ui.add_space(12.0);
                         }
 
-                        self.draw_visualizer(ui, &state);
-                        ui.add_space(18.0);
+                        if self.draw_driver_banner(ui, &state) {
+                            ui.add_space(14.0);
+                        }
+
+                        self.draw_visualizer(ui, &state, telem);
+                        ui.add_space(16.0);
 
                         self.draw_mode_section(ui);
                         divider(ui);
 
-                        self.draw_balance_section(ui);
+                        self.draw_balance_section(ui, telem);
                         divider(ui);
 
                         self.draw_system_section(ui);
@@ -326,29 +350,44 @@ impl eframe::App for SurroundApp {
 }
 
 impl SurroundApp {
-    fn draw_header(&mut self, ui: &mut Ui, state: &SystemAudioState) {
+    fn draw_header(&mut self, ui: &mut Ui, state: &SystemAudioState, telem: ApoTelemetry) {
         let speaker_name = state
             .speaker
             .as_ref()
             .map(|s| s.friendly_name.as_str())
             .unwrap_or("Speakers (Realtek(R) Audio)");
 
+        let layout = state
+            .speaker
+            .as_ref()
+            .map_or("5.1", |s| s.layout_label());
         let installed = state.speaker.as_ref().is_some_and(|s| s.driver_installed);
         let is_default = state.speaker.as_ref().is_some_and(|s| s.is_windows_default);
+        let windows_reset = state.speaker.as_ref().is_some_and(|s| {
+            !s.driver_installed
+                && self.config.installed_endpoint_id.as_deref() == Some(s.id.as_str())
+        });
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Surround 5.1")
+                        egui::RichText::new(format!("Surround {layout}"))
                             .font(semibold(22.0))
                             .color(TEXT),
                     );
                     ui.add_space(6.0);
-                    let (tag, col) = if !installed {
+                    let (tag, col) = if windows_reset {
+                        ("Re-attach needed", AMBER)
+                    } else if !installed {
                         ("Ready to enable", AMBER)
                     } else if !self.config.enabled {
                         ("Off", TEXT_FAINT)
+                    } else if is_default
+                        && self.config.mode == UpmixMode::Auto
+                        && telem.true_51_active
+                    {
+                        (if layout == "7.1" { "True 7.1" } else { "True 5.1" }, EMERALD)
                     } else if is_default {
                         ("Active", EMERALD)
                     } else {
@@ -361,23 +400,49 @@ impl SurroundApp {
                     let rate_khz = sp.sample_rate as f32 / 1000.0;
                     if sp.is_windows_default {
                         format!("{speaker_name}  ·  {} ch  ·  {rate_khz:.0} kHz", sp.channels)
+                    } else if let Some(def_name) = &state.default_device_name {
+                        if state.default_device_channels < 6 {
+                            format!("Standby — {def_name} (2.0 stereo bypassed)")
+                        } else {
+                            format!("Standby — Windows is using {def_name}")
+                        }
                     } else {
-                        format!("Direct on {speaker_name} (pick it in Windows Sound to activate)")
+                        format!("Direct on {speaker_name}")
                     }
                 } else {
-                    "Looking for 5.1 speakers...".into()
+                    "Looking for 5.1 / 7.1 speakers...".into()
                 };
                 ui.label(egui::RichText::new(detail).font(regular(12.5)).color(TEXT_DIM));
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut on = self.config.enabled;
-                if ytm_toggle(ui, &mut on, "Enable 5.1 surround").changed() {
+                if ytm_toggle(ui, &mut on, "Enable surround").changed() {
                     self.config.enabled = on;
                     self.persist_and_sync();
                 }
             });
         });
+    }
+
+    /// Cleanly shows endpoint pills only when more than one 5.1/7.1 device is connected.
+    fn draw_multi_device_picker(&mut self, ui: &mut Ui, state: &SystemAudioState) -> bool {
+        if state.surround_devices.len() <= 1 {
+            return false;
+        }
+        let active_id = state.speaker.as_ref().map(|s| s.id.as_str());
+        ui.horizontal_wrapped(|ui| {
+            for dev in &state.surround_devices {
+                let selected = active_id == Some(dev.id.as_str());
+                let label = format!("{} ({})", dev.friendly_name, dev.layout_label());
+                if ytm_chip(ui, &label, selected).clicked() {
+                    self.config.selected_endpoint_id = Some(dev.id.clone());
+                    self.monitor.set_selected_endpoint(Some(dev.id.clone()));
+                    self.config.save();
+                }
+            }
+        });
+        true
     }
 
     fn draw_driver_banner(&mut self, ui: &mut Ui, state: &SystemAudioState) -> bool {
@@ -401,22 +466,60 @@ impl SurroundApp {
         if !sp.driver_installed {
             let speaker_name = sp.friendly_name.clone();
             let endpoint_id = sp.id.clone();
-            glass_banner(ui, ACCENT, |ui| {
+            let layout = sp.layout_label();
+            let was_reset =
+                self.config.installed_endpoint_id.as_deref() == Some(sp.id.as_str());
+
+            let (tint, title, body, btn_label) = if was_reset {
+                (
+                    AMBER,
+                    format!("Windows Update reset audio settings on {speaker_name}"),
+                    "Your Windows audio driver properties were reset (common after feature updates). Re-attach Surround 5.1 with one click — no reboot needed.".to_owned(),
+                    format!("Re-attach {layout} Engine"),
+                )
+            } else {
+                (
+                    ACCENT,
+                    format!("Enable direct {layout} engine on {speaker_name}"),
+                    "Installs Surround 5.1's built-in Windows audio engine directly on your speakers (no external software, no virtual cables, no reboot).".to_owned(),
+                    format!("Enable Direct {layout} Engine"),
+                )
+            };
+
+            glass_banner(ui, tint, |ui| {
+                ui.label(egui::RichText::new(title).font(semibold(13.5)).color(TEXT));
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new(body).font(regular(12.0)).color(TEXT_DIM));
+                ui.add_space(10.0);
+                if ytm_button(ui, &btn_label, true).clicked() {
+                    self.config.save();
+                    match apo_install::launch_elevated("--install-apo", &endpoint_id) {
+                        Ok(()) => self.action_error = None,
+                        Err(e) => self.action_error = Some(e.to_string()),
+                    }
+                }
+            });
+            return true;
+        }
+
+        if sp.driver_update_available {
+            let endpoint_id = sp.id.clone();
+            glass_banner(ui, AMBER, |ui| {
                 ui.label(
-                    egui::RichText::new(format!("Enable direct 5.1 engine on {speaker_name}"))
+                    egui::RichText::new("Audio engine update ready")
                         .font(semibold(13.5))
                         .color(TEXT),
                 );
                 ui.add_space(3.0);
                 ui.label(
                     egui::RichText::new(
-                        "Installs Surround 5.1's built-in Windows audio engine directly on your Realtek speakers (no external software, no virtual cables, no reboot).",
+                        "A newer surround51_apo.dll is available. Click Update Engine to activate the latest DSP (bass management, Center Width, 7.1).",
                     )
                     .font(regular(12.0))
                     .color(TEXT_DIM),
                 );
                 ui.add_space(10.0);
-                if ytm_button(ui, "Enable Direct 5.1 Engine", true).clicked() {
+                if ytm_button(ui, "Update Engine Now", true).clicked() {
                     self.config.save();
                     match apo_install::launch_elevated("--install-apo", &endpoint_id) {
                         Ok(()) => self.action_error = None,
@@ -430,15 +533,28 @@ impl SurroundApp {
         false
     }
 
-    fn draw_visualizer(&self, ui: &mut Ui, state: &SystemAudioState) {
+    fn draw_visualizer(&self, ui: &mut Ui, state: &SystemAudioState, telem: ApoTelemetry) {
+        let is_71 = state.speaker.as_ref().is_some_and(|s| s.channels >= 8);
         let pair = state
             .speaker
             .as_ref()
             .map(|s| s.surround_pair)
             .unwrap_or(SurroundChannelPair::Rear);
         let (sl, sr) = pair.names();
-        let labels = ["FL", "FR", "C", "LFE", sl, sr];
-        let sub_labels = ["Front L", "Front R", "Center", "Sub", "Rear L", "Rear R"];
+
+        let (count, labels, sub_labels): (usize, [&str; 8], [&str; 8]) = if is_71 {
+            (
+                8,
+                ["FL", "FR", "C", "LFE", "BL", "BR", "SL", "SR"],
+                ["Front L", "Front R", "Center", "Sub", "Back L", "Back R", "Side L", "Side R"],
+            )
+        } else {
+            (
+                6,
+                ["FL", "FR", "C", "LFE", sl, sr, "", ""],
+                ["Front L", "Front R", "Center", "Sub", "Rear L", "Rear R", "", ""],
+            )
+        };
 
         Frame::new()
             .fill(glass(0.04))
@@ -449,18 +565,21 @@ impl SurroundApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Live 5.1 output")
-                            .font(semibold(13.0))
-                            .color(TEXT),
+                        egui::RichText::new(if is_71 {
+                            "Live 7.1 output"
+                        } else {
+                            "Live 5.1 output"
+                        })
+                        .font(semibold(13.0))
+                        .color(TEXT),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let telem = self.shared.as_ref().map(MappedState::telemetry).unwrap_or_default();
                         let mode_hint = if !self.config.enabled {
                             "Bypassed".to_owned()
+                        } else if self.config.mode == UpmixMode::Auto && telem.true_51_active {
+                            format!("Native discrete {} passthrough", if is_71 { "7.1" } else { "5.1" })
                         } else if telem.process_calls > 0 {
                             format!("{} · DSP live ({} ch)", self.config.mode.label(), telem.locked_channels)
-                        } else if telem.attach_count > 0 {
-                            format!("Loaded (init:{} ok:{} rej:{} lock:{})", telem.init_count, telem.format_ok, telem.format_reject, telem.lock_count)
                         } else {
                             self.config.mode.label().to_owned()
                         };
@@ -479,11 +598,11 @@ impl SurroundApp {
                 let (rect, _) = ui.allocate_exact_size(vec2(avail_w, total_h), Sense::hover());
                 let painter = ui.painter();
 
-                let gap = 12.0;
-                let col_w = ((avail_w - gap * 5.0) / 6.0).max(28.0);
-                let pill_w = (col_w * 0.42).clamp(12.0, 22.0);
+                let gap = if is_71 { 8.0 } else { 12.0 };
+                let col_w = ((avail_w - gap * (count as f32 - 1.0)) / count as f32).max(24.0);
+                let pill_w = (col_w * 0.42).clamp(10.0, 22.0);
 
-                for i in 0..6 {
+                for i in 0..count {
                     let cx = rect.left() + i as f32 * (col_w + gap) + col_w * 0.5;
                     let track = Rect::from_min_size(
                         pos2(cx - pill_w * 0.5, rect.top()),
@@ -503,6 +622,8 @@ impl SurroundApp {
                             glass(0.22)
                         } else if self.smooth_peaks[i] > 0.92 {
                             AMBER
+                        } else if self.config.mode == UpmixMode::Auto && telem.true_51_active {
+                            EMERALD
                         } else if i == 3 {
                             ACCENT_SOFT
                         } else {
@@ -535,7 +656,7 @@ impl SurroundApp {
                         pos2(cx, track.bottom() + 27.0),
                         Align2::CENTER_CENTER,
                         sub_labels[i],
-                        regular(10.5),
+                        regular(10.0),
                         TEXT_FAINT,
                     );
                 }
@@ -568,7 +689,7 @@ impl SurroundApp {
                 self.config.mode = UpmixMode::SurroundMatrix;
                 changed = true;
             }
-            if ytm_chip(ui, "Auto 5.1", self.config.mode == UpmixMode::Auto).clicked() {
+            if ytm_chip(ui, "Auto 5.1 / 7.1", self.config.mode == UpmixMode::Auto).clicked() {
                 self.config.mode = UpmixMode::Auto;
                 changed = true;
             }
@@ -579,20 +700,45 @@ impl SurroundApp {
                 .font(regular(12.0))
                 .color(TEXT_DIM),
         );
-        ui.add_space(10.0);
+
+        if self.config.mode == UpmixMode::SurroundMatrix {
+            ui.add_space(4.0);
+            ui.add_enabled_ui(self.config.enabled, |ui| {
+                setting_row(
+                    ui,
+                    "Center width",
+                    Some("Higher keeps the front stereo soundstage wide; lower focuses vocals in Center"),
+                    225.0,
+                    |ui| {
+                        changed |= ytm_slider(
+                            ui,
+                            &mut self.config.center_width,
+                            (0.0, 1.0, 0.05),
+                            0.50,
+                            |v| format!("{:.0}%", v * 100.0),
+                            "Center width",
+                        );
+                    },
+                );
+            });
+        } else {
+            ui.add_space(8.0);
+        }
 
         if changed {
             self.persist_and_sync();
         }
     }
 
-    fn draw_balance_section(&mut self, ui: &mut Ui) {
+    fn draw_balance_section(&mut self, ui: &mut Ui, telem: ApoTelemetry) {
         let mut changed = false;
+        let auto_passthrough =
+            self.config.enabled && self.config.mode == UpmixMode::Auto && telem.true_51_active;
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("SPEAKER BALANCE")
+                egui::RichText::new("SPEAKER BALANCE & BASS MANAGEMENT")
                     .font(semibold(11.0))
                     .color(TEXT_FAINT),
             );
@@ -600,7 +746,9 @@ impl SurroundApp {
             let modified = (self.config.surround_gain - def.surround_gain).abs() > 0.005
                 || (self.config.center_gain - def.center_gain).abs() > 0.005
                 || (self.config.lfe_gain - def.lfe_gain).abs() > 0.005
-                || (self.config.lfe_crossover_hz - def.lfe_crossover_hz).abs() > 0.5;
+                || (self.config.lfe_crossover_hz - def.lfe_crossover_hz).abs() > 0.5
+                || (self.config.center_width - def.center_width).abs() > 0.005
+                || self.config.bass_management != def.bass_management;
             if modified {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let resp = ui
@@ -620,14 +768,24 @@ impl SurroundApp {
                 });
             }
         });
+        if auto_passthrough {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Discrete 5.1/7.1 source detected — playing natively untouched (upmix sliders bypassed).",
+                )
+                .font(regular(11.5))
+                .color(EMERALD),
+            );
+        }
         ui.add_space(2.0);
 
-        let enabled = self.config.enabled;
+        let enabled = self.config.enabled && !auto_passthrough;
         ui.add_enabled_ui(enabled, |ui| {
             setting_row(
                 ui,
                 "Surround speakers",
-                Some("Rear left and right level"),
+                Some("Rear & side surround level"),
                 225.0,
                 |ui| {
                     changed |= ytm_slider(
@@ -681,11 +839,24 @@ impl SurroundApp {
                     changed |= ytm_slider(
                         ui,
                         &mut self.config.lfe_crossover_hz,
-                        (60.0, 150.0, 5.0),
+                        (40.0, 200.0, 5.0),
                         90.0,
                         |v| format!("{v:.0} Hz"),
                         "Subwoofer crossover",
                     );
+                },
+            );
+            let mut bm = self.config.bass_management;
+            setting_row(
+                ui,
+                "Satellite bass management",
+                Some("High-pass front, center, and surround speakers at the crossover to protect small speakers"),
+                70.0,
+                |ui| {
+                    if ytm_toggle(ui, &mut bm, "Satellite bass management").changed() {
+                        self.config.bass_management = bm;
+                        changed = true;
+                    }
                 },
             );
         });
@@ -746,6 +917,9 @@ impl SurroundApp {
                     }
                 }
                 if ytm_button(ui, "Uninstall Engine", false).clicked() {
+                    // Explicit user uninstall: clear saved endpoint so we don't flag it as a Windows Update reset.
+                    self.config.installed_endpoint_id = None;
+                    self.config.save();
                     match apo_install::launch_elevated("--uninstall-apo", &sp.id) {
                         Ok(()) => self.action_error = None,
                         Err(e) => self.action_error = Some(e.to_string()),

@@ -29,84 +29,28 @@ pub fn drain() -> Vec<TrayCmd> {
     std::mem::take(&mut *PENDING.lock().unwrap())
 }
 
-/// Renders a crisp RGBA icon with ytm-rs obsidian background and crimson 5.1 speaker ring.
+const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+/// Decodes our embedded custom app icon at `size x size` RGBA, dimming/desaturating it when bypassed.
 pub fn render_icon_rgba(size: u32, active: bool) -> Vec<u8> {
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let s = size as f32;
-    let cx = s * 0.5;
-    let cy = s * 0.5;
-    let r_outer = s * 0.46;
-
-    let (accent_r, accent_g, accent_b) = if active {
-        (255.0f32, 48.0, 72.0) // ytm-rs crimson red
-    } else {
-        (130.0f32, 124.0, 140.0)
-    };
-
-    for y in 0..size {
-        for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let dx = px - cx;
-            let dy = py - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * size + x) * 4) as usize;
-
-            let bg_alpha = (r_outer - dist + 0.8).clamp(0.0, 1.0);
-            if bg_alpha <= 0.0 {
-                continue;
+    if let Ok(img) = image::load_from_memory(EMBEDDED_ICON_PNG) {
+        let resized = img
+            .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+        let mut rgba = resized.into_raw();
+        if !active {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                let lum = ((0.299 * px[0] as f32) + (0.587 * px[1] as f32) + (0.114 * px[2] as f32))
+                    * 0.72;
+                let v = lum.round().clamp(0.0, 255.0) as u8;
+                px[0] = v;
+                px[1] = v;
+                px[2] = v;
             }
-
-            let mut r = 16.0f32;
-            let mut g = 13.0f32;
-            let mut b = 19.0f32;
-
-            let ring_dist = (dist - r_outer * 0.84).abs();
-            let ring_w = s * 0.072;
-            let ring_a = (ring_w - ring_dist + 0.6).clamp(0.0, 1.0);
-            if ring_a > 0.0 {
-                r = r * (1.0 - ring_a) + accent_r * ring_a;
-                g = g * (1.0 - ring_a) + accent_g * ring_a;
-                b = b * (1.0 - ring_a) + accent_b * ring_a;
-            }
-
-            let sat_r = r_outer * 0.52;
-            let dot_r = s * 0.085;
-            let angles: [f32; 5] = [
-                -std::f32::consts::FRAC_PI_2,
-                -std::f32::consts::FRAC_PI_2 - 0.85,
-                -std::f32::consts::FRAC_PI_2 + 0.85,
-                -std::f32::consts::FRAC_PI_2 - 0.70,
-                -std::f32::consts::FRAC_PI_2 + 0.70,
-            ];
-            let mut dot_hit = 0.0f32;
-            for ang in angles {
-                let sx = cx + sat_r * ang.cos();
-                let sy = cy + sat_r * ang.sin();
-                let dd = ((px - sx).powi(2) + (py - sy).powi(2)).sqrt();
-                dot_hit = dot_hit.max((dot_r - dd + 0.6).clamp(0.0, 1.0));
-            }
-            let lfe_hit = ((s * 0.11) - dist + 0.6).clamp(0.0, 1.0);
-            let fg = dot_hit.max(lfe_hit);
-            if fg > 0.0 {
-                let (dr, dg, db) = if lfe_hit > dot_hit && active {
-                    (242.0f32, 240.0, 245.0)
-                } else {
-                    (accent_r, accent_g, accent_b)
-                };
-                r = r * (1.0 - fg) + dr * fg;
-                g = g * (1.0 - fg) + dg * fg;
-                b = b * (1.0 - fg) + db * fg;
-            }
-
-            rgba[idx] = r.round() as u8;
-            rgba[idx + 1] = g.round() as u8;
-            rgba[idx + 2] = b.round() as u8;
-            rgba[idx + 3] = (bg_alpha * 255.0).round() as u8;
         }
+        return rgba;
     }
-
-    rgba
+    vec![0u8; (size * size * 4) as usize]
 }
 
 pub struct TrayController {

@@ -47,29 +47,6 @@ const APOERR_FORMAT_NOT_SUPPORTED: HRESULT = HRESULT(0x887D_0006u32 as i32);
 
 static OBJECT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
-static DIAG_LINES: AtomicUsize = AtomicUsize::new(0);
-
-fn diag_log(msg: &str) {
-    if DIAG_LINES.fetch_add(1, Ordering::Relaxed) >= 50 {
-        return;
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(r"C:\ProgramData\Surround51\apo_diag.txt")
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "{msg}");
-    }
-}
-
-fn fmt_guid(g: &GUID) -> String {
-    format!(
-        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
-        g.data1, g.data2, g.data3, g.data4[0], g.data4[1], g.data4[2], g.data4[3], g.data4[4],
-        g.data4[5], g.data4[6], g.data4[7],
-    )
-}
 
 /// Returns all 6 COM interface IIDs supported by our APO.
 pub fn apo_interface_iids() -> [GUID; 6] {
@@ -271,14 +248,6 @@ impl AggregatedApo {
             && req_fmt.fFramesPerSecond >= 8_000.0;
 
         if !is_float32 {
-            diag_log(&format!(
-                "check_format REJECTED ch={} sr={} bits={} bytes={} guid={}",
-                req_fmt.dwSamplesPerFrame,
-                req_fmt.fFramesPerSecond,
-                req_fmt.dwValidBitsPerSample,
-                req_fmt.dwBytesPerSampleContainer,
-                fmt_guid(&req_fmt.guidFormatType)
-            ));
             unsafe {
                 if let Some(ref m) = (*self.rt.get()).mapped
                     && m.is_writable()
@@ -427,9 +396,9 @@ unsafe extern "system" fn apo_get_reg_props(
                 | APO_FLAG_BITSPERSAMPLE_MUST_MATCH.0,
         );
         write_utf16(&mut props.szFriendlyName, "Surround 5.1 Audio Engine");
-        write_utf16(&mut props.szCopyrightInfo, "Surround 5.1");
-        props.u32MajorVersion = 1;
-        props.u32MinorVersion = 0;
+        write_utf16(&mut props.szCopyrightInfo, "Copyright (c) 2026 Mohamed-Moslem-Allouch");
+        props.u32MajorVersion = 0;
+        props.u32MinorVersion = 2;
         props.u32MinInputConnections = 1;
         props.u32MaxInputConnections = 1;
         props.u32MinOutputConnections = 1;
@@ -449,7 +418,7 @@ unsafe extern "system" fn apo_get_reg_props(
 
 unsafe extern "system" fn apo_initialize(
     this: *mut c_void,
-    cbdatasize: u32,
+    _cbdatasize: u32,
     _pbydata: *const u8,
 ) -> HRESULT {
     let me = unsafe { AggregatedApo::from_slot(this, 1) };
@@ -467,7 +436,6 @@ unsafe extern "system" fn apo_initialize(
             m.layout().apo_init_count.fetch_add(1, Ordering::Relaxed);
         }
     }
-    diag_log(&format!("Initialize OK cbDataSize={cbdatasize}"));
     S_OK
 }
 
@@ -580,6 +548,14 @@ unsafe extern "system" fn rt_process(
             };
             let out_slice = std::slice::from_raw_parts_mut(dst, total_samples);
             rt.upmixer.process_buffer(out_slice, channels, &cfg);
+            if let Some(ref m) = rt.mapped
+                && m.is_writable()
+            {
+                m.layout().apo_true_51_active.store(
+                    u32::from(rt.upmixer.is_true_51_detected()),
+                    Ordering::Relaxed,
+                );
+            }
         }
     }
 }
@@ -649,10 +625,6 @@ unsafe extern "system" fn cfg_lock(
                 .apo_locked_channels
                 .store(rt.channels as u32, Ordering::Relaxed);
         }
-        diag_log(&format!(
-            "LockForProcess OK ch={} sr={}",
-            rt.channels, rt.sample_rate
-        ));
     }
 
     me.locked.store(true, Ordering::Release);
@@ -762,12 +734,6 @@ impl IClassFactory_Impl for SurroundApoFactory_Impl {
         unsafe {
             (*obj).nd_release();
         }
-        diag_log(&format!(
-            "CreateInstance agg={} riid={} hr=0x{:08X}",
-            !outer_raw.is_null(),
-            fmt_guid(&iid),
-            hr.0 as u32
-        ));
         hr.ok()
     }
 
@@ -837,13 +803,7 @@ pub unsafe extern "system" fn DllGetClassObject(
             m.layout().apo_factory_count.fetch_add(1, Ordering::Relaxed);
         }
         let factory: IClassFactory = SurroundApoFactory.into();
-        let hr = factory.query(riid, ppv);
-        diag_log(&format!(
-            "DllGetClassObject riid={} hr=0x{:08X}",
-            fmt_guid(&*riid),
-            hr.0 as u32
-        ));
-        hr
+        factory.query(riid, ppv)
     }
 }
 
