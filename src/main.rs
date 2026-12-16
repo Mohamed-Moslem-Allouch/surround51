@@ -3,6 +3,8 @@
 mod apo_install;
 mod config;
 mod meter;
+mod policy_config;
+mod power;
 mod startup;
 mod tray;
 mod ui;
@@ -37,6 +39,12 @@ fn main() -> Result<()> {
         if let Err(e) = apo_install::uninstall_from_endpoint(endpoint) {
             apo_install::record_install_error(&e);
             return Err(e);
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--wake-recover") {
+        if let Err(e) = apo_install::recover_after_wake() {
+            log::warn!("Wake recovery failed: {e:#}");
         }
         return Ok(());
     }

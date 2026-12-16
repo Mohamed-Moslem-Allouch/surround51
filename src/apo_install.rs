@@ -5,8 +5,10 @@
 //! EFX APO on `PKEY_CompositeFX_EndpointEffectClsid`, sets up `live_state.bin` ACLs
 //! for `LOCAL SERVICE` + `Users`, and restarts `Audiosrv` so 5.1 takes effect immediately.
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -42,18 +44,40 @@ const COMPOSITE_MFX_VALUE: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14";
 const COMPOSITE_EFX_VALUE: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15";
 const BACKUP_FILE: &str = r"C:\ProgramData\Surround51\backup.json";
 const INSTALL_ERROR_FILE: &str = r"C:\ProgramData\Surround51\last_install_error.txt";
+const WAKE_COOLDOWN_FILE: &str = r"C:\ProgramData\Surround51\last_wake_recover";
 const OLD_DLL_PATH: &str = r"C:\Program Files\Surround51\surround51_apo.old.dll";
+const INSTALLED_EXE_PATH: &str = r"C:\Program Files\Surround51\Surround51.exe";
+const OLD_EXE_PATH: &str = r"C:\Program Files\Surround51\Surround51.old.exe";
+const WAKE_TASK_NAME: &str = r"\Surround51\WakeRecovery";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Returns `true` when the local `surround51_apo.dll` beside `Surround51.exe` differs
-/// from the installed copy in `C:\Program Files\Surround51\surround51_apo.dll`.
+fn silent_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Returns `true` when the local `surround51_apo.dll` or `Surround51.exe` differs
+/// from the installed copy in `C:\Program Files\Surround51\`.
 pub fn is_dll_update_available() -> bool {
-    let Ok(src) = locate_source_dll() else {
-        return false;
-    };
-    if src == Path::new(INSTALLED_DLL_PATH) {
-        return false;
+    if let Ok(src) = locate_source_dll()
+        && src != Path::new(INSTALLED_DLL_PATH)
+        && file_is_newer_or_different(&src, Path::new(INSTALLED_DLL_PATH))
+    {
+        return true;
     }
-    let (Ok(a), Ok(b)) = (std::fs::metadata(&src), std::fs::metadata(INSTALLED_DLL_PATH)) else {
+    if let Ok(cur_exe) = std::env::current_exe()
+        && cur_exe != Path::new(INSTALLED_EXE_PATH)
+        && (!Path::new(INSTALLED_EXE_PATH).exists()
+            || file_is_newer_or_different(&cur_exe, Path::new(INSTALLED_EXE_PATH)))
+    {
+        return true;
+    }
+    false
+}
+
+fn file_is_newer_or_different(src: &Path, dst: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (std::fs::metadata(src), std::fs::metadata(dst)) else {
         return false;
     };
     if a.len() != b.len() {
@@ -170,6 +194,18 @@ pub fn install_on_endpoint(endpoint_id: &str, initial: &DspSnapshot) -> Result<(
             )
         })?;
     }
+    // Copy Surround51.exe beside the installed DLL so our silent SYSTEM wake-recovery task works
+    // even if the user later moves their portable folder.
+    if let Ok(cur_exe) = std::env::current_exe()
+        && cur_exe != Path::new(INSTALLED_EXE_PATH)
+    {
+        let _ = std::fs::remove_file(OLD_EXE_PATH);
+        if Path::new(INSTALLED_EXE_PATH).exists() {
+            let _ = std::fs::rename(INSTALLED_EXE_PATH, OLD_EXE_PATH);
+        }
+        let _ = std::fs::copy(&cur_exe, INSTALLED_EXE_PATH);
+        let _ = std::fs::remove_file(OLD_EXE_PATH);
+    }
     run_icacls(INSTALL_DIR, &["*S-1-5-32-545:(OI)(CI)(RX)", "*S-1-5-19:(OI)(CI)(RX)"])?;
 
     // Register COM InprocServer32.
@@ -241,13 +277,94 @@ pub fn install_on_endpoint(endpoint_id: &str, initial: &DspSnapshot) -> Result<(
     current.insert(0, APO_CLSID_STR.to_owned());
     write_multi_sz(HKEY_LOCAL_MACHINE, &fx_subkey, COMPOSITE_MFX_VALUE, &current)?;
 
+    // Register a silent SYSTEM wake-recovery task so Sleep / Hibernate automatically re-engages
+    // our 5.1 APO on Realtek / Windows Audio without requiring a UAC prompt or manual Update Engine.
+    if let Err(e) = install_wake_recovery_task() {
+        log::warn!("Could not register sleep/wake recovery task: {e:#}");
+    }
+
     restart_audiosrv()?;
     let _ = std::fs::remove_file(OLD_DLL_PATH);
     Ok(())
 }
 
+/// Returns `true` if the `SYSTEM` wake-recovery task already ran within the last 18 seconds.
+pub fn wake_recovery_ran_recently() -> bool {
+    std::fs::metadata(WAKE_COOLDOWN_FILE)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|d| d < Duration::from_secs(18))
+}
+
+/// Runs silently as `NT AUTHORITY\SYSTEM` via Windows Task Scheduler when the PC wakes from
+/// Sleep or Hibernate: waits for Realtek/HDAudio codec D3->D0 resume, verifies our MFX entry
+/// is intact, refreshes `Audiosrv`, and bounces the speaker layout (`5.1 -> 7.1 -> 5.1`) via
+/// `IPolicyConfig` so Realtek's hardware codec re-programs all 5.1 analog jacks automatically.
+pub fn recover_after_wake() -> Result<()> {
+    // Deduplicate back-to-back Kernel-Power 107 + Power-Troubleshooter 1 wake events.
+    if let Ok(meta) = std::fs::metadata(WAKE_COOLDOWN_FILE)
+        && let Ok(modified) = meta.modified()
+        && let Ok(elapsed) = SystemTime::now().duration_since(modified)
+        && elapsed < Duration::from_secs(12)
+    {
+        return Ok(());
+    }
+    let _ = std::fs::create_dir_all(PROGRAM_DATA_DIR);
+    let _ = std::fs::write(WAKE_COOLDOWN_FILE, b"wake");
+
+    // Allow Realtek UAD/HDAudio jack-sense & retasking (~3-4 s after wake) to settle first.
+    std::thread::sleep(Duration::from_secs(4));
+
+    // Ensure our APO CLSID is still installed and first in MFX on the configured endpoint.
+    let mut target_guid: Option<String> = None;
+    if let Ok(bytes) = std::fs::read(BACKUP_FILE)
+        && let Ok(backup) = serde_json::from_slice::<FxBackup>(&bytes)
+        && !backup.endpoint_guid.is_empty()
+    {
+        let fx_subkey = format!(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{}\FxProperties",
+            backup.endpoint_guid
+        );
+        let mut current =
+            read_multi_sz(HKEY_LOCAL_MACHINE, &fx_subkey, COMPOSITE_MFX_VALUE).unwrap_or_default();
+        let already_first = current
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case(APO_CLSID_STR));
+        if !already_first {
+            let _ = grant_admin_access_to_reg_key(&format!(r"MACHINE\{fx_subkey}"));
+            current.retain(|s| !s.eq_ignore_ascii_case(APO_CLSID_STR));
+            current.insert(0, APO_CLSID_STR.to_owned());
+            let _ = write_multi_sz(HKEY_LOCAL_MACHINE, &fx_subkey, COMPOSITE_MFX_VALUE, &current);
+        }
+        target_guid = Some(backup.endpoint_guid);
+    }
+
+    if Path::new(SHARED_STATE_PATH).exists() {
+        let _ = run_icacls(
+            SHARED_STATE_PATH,
+            &["*S-1-5-32-545:(M)", "*S-1-5-19:(M)"],
+        );
+    }
+
+    restart_audiosrv()?;
+
+    // Give Audiosrv + Realtek endpoint ~1.5 s to finish initializing, then bounce the speaker
+    // channel mask (`5.1 -> 7.1 -> 5.1`) so Realtek's hardware codec re-arms all 5.1 jacks.
+    if let Some(guid) = target_guid {
+        std::thread::sleep(Duration::from_millis(1500));
+        if let Err(e) = crate::policy_config::reprogram_speaker_layout(&guid) {
+            log::warn!("Speaker layout bounce after wake failed: {e:#}");
+        }
+    }
+
+    let _ = std::fs::write(WAKE_COOLDOWN_FILE, b"done");
+    Ok(())
+}
+
 /// Cleanly removes our APO from the endpoint's EFX chain and restores original Realtek state.
 pub fn uninstall_from_endpoint(endpoint_id: &str) -> Result<()> {
+    let _ = remove_wake_recovery_task();
     let guid = endpoint_guid(endpoint_id);
     if !guid.is_empty() {
         let fx_subkey = format!(
@@ -275,6 +392,99 @@ pub fn uninstall_from_endpoint(endpoint_id: &str) -> Result<()> {
 
     let _ = restart_audiosrv();
     let _ = std::fs::remove_file(INSTALLED_DLL_PATH);
+    let _ = std::fs::remove_file(OLD_DLL_PATH);
+    let _ = std::fs::remove_file(WAKE_COOLDOWN_FILE);
+    if std::env::current_exe().ok().as_deref() != Some(Path::new(INSTALLED_EXE_PATH)) {
+        let _ = std::fs::remove_file(INSTALLED_EXE_PATH);
+        let _ = std::fs::remove_file(OLD_EXE_PATH);
+    }
+    Ok(())
+}
+
+fn install_wake_recovery_task() -> Result<()> {
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>Mohamed-Moslem-Allouch</Author>
+    <Description>Automatically re-engages Surround 5.1 audio engine after Windows sleep or hibernate.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=107 or EventID=507)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{INSTALLED_EXE_PATH}</Command>
+      <Arguments>--wake-recover</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    );
+
+    let xml_path = PathBuf::from(PROGRAM_DATA_DIR).join("wake_task.xml");
+    // Task Scheduler XML expects UTF-16LE with BOM.
+    let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+    utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&xml_path, utf16_bytes).context("Failed to write wake task XML")?;
+
+    let status = silent_cmd("schtasks")
+        .args([
+            "/Create",
+            "/TN",
+            WAKE_TASK_NAME,
+            "/XML",
+            &xml_path.to_string_lossy(),
+            "/F",
+        ])
+        .status()
+        .context("Failed to invoke schtasks")?;
+    let _ = std::fs::remove_file(&xml_path);
+    if !status.success() {
+        bail!("schtasks /Create failed for {WAKE_TASK_NAME}");
+    }
+    Ok(())
+}
+
+fn remove_wake_recovery_task() -> Result<()> {
+    let _ = silent_cmd("schtasks")
+        .args(["/Delete", "/TN", WAKE_TASK_NAME, "/F"])
+        .status();
     Ok(())
 }
 
@@ -293,7 +503,7 @@ fn locate_source_dll() -> Result<PathBuf> {
 }
 
 fn run_icacls(path: &str, grants: &[&str]) -> Result<()> {
-    let mut cmd = Command::new("icacls");
+    let mut cmd = silent_cmd("icacls");
     cmd.arg(path);
     for g in grants {
         cmd.arg("/grant").arg(g);
@@ -307,14 +517,14 @@ fn run_icacls(path: &str, grants: &[&str]) -> Result<()> {
 }
 
 fn stop_audiosrv() -> Result<()> {
-    let _ = Command::new("net").args(["stop", "Audiosrv", "/y"]).status();
+    let _ = silent_cmd("net").args(["stop", "Audiosrv", "/y"]).status();
     Ok(())
 }
 
 fn restart_audiosrv() -> Result<()> {
-    let _ = Command::new("net").args(["stop", "Audiosrv", "/y"]).status();
-    let _ = Command::new("net").args(["start", "AudioEndpointBuilder"]).status();
-    let status = Command::new("net")
+    let _ = silent_cmd("net").args(["stop", "Audiosrv", "/y"]).status();
+    let _ = silent_cmd("net").args(["start", "AudioEndpointBuilder"]).status();
+    let status = silent_cmd("net")
         .args(["start", "Audiosrv"])
         .status()
         .context("Failed to restart Windows Audio service")?;

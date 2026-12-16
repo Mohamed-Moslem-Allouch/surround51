@@ -617,13 +617,15 @@ unsafe extern "system" fn cfg_lock(
         if rt.mapped.is_none() {
             rt.mapped = MappedState::open_for_apo(SHARED_STATE_PATH);
         }
-        if let Some(ref m) = rt.mapped
-            && m.is_writable()
-        {
-            m.layout().apo_lock_count.fetch_add(1, Ordering::Relaxed);
-            m.layout()
-                .apo_locked_channels
-                .store(rt.channels as u32, Ordering::Relaxed);
+        if let Some(ref m) = rt.mapped {
+            let snap = m.read();
+            rt.upmixer.sync_enabled_state(snap.enabled);
+            if m.is_writable() {
+                m.layout().apo_lock_count.fetch_add(1, Ordering::Relaxed);
+                m.layout()
+                    .apo_locked_channels
+                    .store(rt.channels as u32, Ordering::Relaxed);
+            }
         }
     }
 
@@ -703,6 +705,19 @@ static VTBL_FX3: IAudioSystemEffects3_Vtbl = IAudioSystemEffects3_Vtbl {
 
 #[implement(IClassFactory)]
 struct SurroundApoFactory;
+
+impl SurroundApoFactory {
+    fn new() -> Self {
+        OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for SurroundApoFactory {
+    fn drop(&mut self) {
+        OBJECT_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 impl IClassFactory_Impl for SurroundApoFactory_Impl {
     fn CreateInstance(
@@ -802,7 +817,7 @@ pub unsafe extern "system" fn DllGetClassObject(
         {
             m.layout().apo_factory_count.fetch_add(1, Ordering::Relaxed);
         }
-        let factory: IClassFactory = SurroundApoFactory.into();
+        let factory: IClassFactory = SurroundApoFactory::new().into();
         factory.query(riid, ppv)
     }
 }

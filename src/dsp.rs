@@ -130,23 +130,30 @@ impl Biquad {
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
-        let xd = x as f64;
+        let xd = if x.is_finite() { x as f64 } else { 0.0 };
+        if !self.z1.is_finite() || !self.z2.is_finite() {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+        }
         let y = self.b0 * xd + self.z1;
         self.z1 = self.b1 * xd - self.a1 * y + self.z2;
         self.z2 = self.b2 * xd - self.a2 * y;
-        if self.z1.abs() < 1e-30 {
+        if !self.z1.is_finite() || self.z1.abs() < 1e-30 {
             self.z1 = 0.0;
         }
-        if self.z2.abs() < 1e-30 {
+        if !self.z2.is_finite() || self.z2.abs() < 1e-30 {
             self.z2 = 0.0;
         }
-        y as f32
+        if y.is_finite() { y as f32 } else { 0.0 }
     }
 }
 
 /// Smooth soft-clipper: transparent up to 0.92, asymptotically capped at 0.992 (-0.07 dBFS).
 #[inline]
 pub fn soft_clip(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
     const KNEE: f32 = 0.92;
     const CEILING: f32 = 0.992;
     const HEADROOM: f32 = CEILING - KNEE;
@@ -272,6 +279,10 @@ impl SurroundUpmixer {
         self.true_51_detected = false;
     }
 
+    pub fn sync_enabled_state(&mut self, enabled: bool) {
+        self.enabled_blend = if enabled { 1.0 } else { 0.0 };
+    }
+
     pub fn is_true_51_detected(&self) -> bool {
         self.true_51_detected
     }
@@ -282,6 +293,26 @@ impl SurroundUpmixer {
         let ch_count = frame.len();
         if ch_count < 6 {
             return;
+        }
+
+        // Guard against corrupt NaN/Inf samples from hardware codecs waking from sleep/hibernate.
+        let limit = ch_count.min(8);
+        for s in &mut frame[..limit] {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
+        if !self.front_energy_env.is_finite() {
+            self.front_energy_env = 0.0;
+        }
+        if !self.aux_energy_env.is_finite() {
+            self.aux_energy_env = 0.0;
+        }
+        if !self.discrete_blend.is_finite() {
+            self.discrete_blend = 0.0;
+        }
+        if !self.enabled_blend.is_finite() {
+            self.enabled_blend = if cfg.enabled { 1.0 } else { 0.0 };
         }
 
         let crossover = cfg.lfe_crossover_hz;
@@ -693,5 +724,35 @@ mod tests {
         assert!((frame[0] - 0.5).abs() < 1e-5);
         assert_eq!(frame[2], 0.0);
         assert_eq!(frame[4], 0.0);
+    }
+
+    #[test]
+    fn recovers_cleanly_from_nan_and_inf_wake_samples() {
+        let mut up = SurroundUpmixer::new(192_000.0);
+        let cfg = DspSnapshot {
+            mode: ModeCode::Auto,
+            bass_management: true,
+            ..Default::default()
+        };
+        let mut bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, 0.0];
+        up.process_frame(&mut bad, &cfg);
+        assert!(bad.iter().all(|s| s.is_finite()));
+
+        // Subsequent normal 500 Hz stereo frames must upmix cleanly with zero NaN poisoning.
+        let sr = 192_000.0f32;
+        let mut max_rl = 0.0f32;
+        let mut max_rr = 0.0f32;
+        for n in 0..2000 {
+            let s = (2.0 * PI * 500.0 * n as f32 / sr).sin() * 0.5;
+            let mut good = [s, -s * 0.8, 0.0, 0.0, 0.0, 0.0];
+            up.process_frame(&mut good, &cfg);
+            assert!(good.iter().all(|v| v.is_finite()));
+            if n >= 500 {
+                max_rl = max_rl.max(good[4].abs());
+                max_rr = max_rr.max(good[5].abs());
+            }
+        }
+        assert!(max_rl > 0.35, "RL should recover after NaN wake glitch (got {max_rl})");
+        assert!(max_rr > 0.25, "RR should recover after NaN wake glitch (got {max_rr})");
     }
 }

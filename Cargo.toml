@@ -1,6 +1,6 @@
 [package]
 name = "surround51"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 authors = ["Mohamed-Moslem-Allouch"]
 license = "MIT"
@@ -47,6 +47,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_SystemServices",

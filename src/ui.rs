@@ -4,7 +4,7 @@
 //! multi-device support, and Windows Update resilience.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
@@ -16,10 +16,13 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
+use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
 
 use crate::apo_install;
 use crate::config::{AppConfig, UpmixMode};
-use crate::meter::{SpeakerMonitor, SurroundChannelPair, SystemAudioState};
+use crate::meter::{self, SpeakerMonitor, SurroundChannelPair, SystemAudioState};
+use crate::policy_config;
+use crate::power::PowerWatcher;
 use crate::startup;
 use crate::tray::{self, TrayCmd, TrayController};
 
@@ -72,7 +75,10 @@ pub struct SurroundApp {
     config: AppConfig,
     shared: Option<MappedState>,
     monitor: SpeakerMonitor,
+    power: PowerWatcher,
     tray: Option<TrayController>,
+    hwnd: Option<isize>,
+    wake_refresh_at: Vec<(Instant, bool)>,
     visible: bool,
     start_hidden_pending: bool,
     quitting: bool,
@@ -90,7 +96,7 @@ impl SurroundApp {
     ) -> Self {
         install_fonts(&cc.egui_ctx);
         apply_ytm_theme(&cc.egui_ctx);
-        style_native_titlebar(cc);
+        let hwnd = style_native_titlebar(cc);
 
         let mut startup_error = None;
         if config.launch_at_startup {
@@ -106,6 +112,9 @@ impl SurroundApp {
         let snap = config.to_snapshot();
         let shared = MappedState::open_or_create_writable(SHARED_STATE_PATH, &snap);
         let monitor = SpeakerMonitor::start(!start_minimized, config.selected_endpoint_id.clone());
+
+        let power_wake_ctx = cc.egui_ctx.clone();
+        let power = PowerWatcher::start(move || power_wake_ctx.request_repaint());
 
         let wake_ctx = cc.egui_ctx.clone();
         let tray = match TrayController::new(
@@ -125,7 +134,10 @@ impl SurroundApp {
             config,
             shared,
             monitor,
+            power,
             tray,
+            hwnd,
+            wake_refresh_at: Vec::new(),
             visible: !start_minimized,
             start_hidden_pending: start_minimized,
             quitting: false,
@@ -177,6 +189,13 @@ impl SurroundApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        if let Some(raw_hwnd) = self.hwnd {
+            let hwnd = HWND(raw_hwnd as *mut _);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
         if let Some(t) = &mut self.tray {
             t.sync(
                 true,
@@ -204,6 +223,14 @@ impl SurroundApp {
     fn handle_tray_commands(&mut self, ctx: &egui::Context) {
         for cmd in tray::drain() {
             match cmd {
+                TrayCmd::ShowWindow => {
+                    self.show_window(ctx);
+                }
+                TrayCmd::ShowMenu => {
+                    if let Some(t) = &self.tray {
+                        t.show_menu();
+                    }
+                }
                 TrayCmd::ToggleWindow => {
                     if self.visible {
                         self.hide_window(ctx);
@@ -220,6 +247,9 @@ impl SurroundApp {
                     self.config.enabled = true;
                     self.persist_and_sync();
                 }
+                TrayCmd::RefreshHardware => {
+                    self.trigger_hardware_reprogram(ctx);
+                }
                 TrayCmd::ToggleStartup => {
                     self.set_startup(!self.config.launch_at_startup);
                 }
@@ -230,6 +260,84 @@ impl SurroundApp {
                     self.quitting = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
+            }
+        }
+    }
+    fn active_speaker_endpoint_id(&self) -> Option<String> {
+        self.monitor
+            .state()
+            .speaker
+            .map(|s| s.id)
+            .or_else(|| self.config.selected_endpoint_id.clone())
+            .or_else(|| self.config.installed_endpoint_id.clone())
+    }
+
+    fn trigger_hardware_reprogram(&mut self, ctx: &egui::Context) {
+        let Some(ep_id) = self.active_speaker_endpoint_id() else {
+            return;
+        };
+        let sel = self.config.selected_endpoint_id.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = policy_config::reprogram_speaker_layout(&ep_id) {
+                log::warn!("Manual speaker hardware refresh failed: {e:#}");
+            }
+            meter::poke_audio_endpoint(sel.as_deref());
+        });
+        let now = Instant::now();
+        self.wake_refresh_at.push((now + Duration::from_secs(2), false));
+        ctx.request_repaint_after(Duration::from_secs(2));
+    }
+
+    fn handle_power_resume(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.power.take_wake_event() {
+            log::info!("System resumed from sleep/hibernate — resyncing audio engine state");
+            let snap = self.config.to_snapshot();
+            self.shared = MappedState::open_or_create_writable(SHARED_STATE_PATH, &snap);
+            self.monitor.force_refresh();
+            self.wake_refresh_at = vec![
+                (now + Duration::from_secs(2), false),
+                (now + Duration::from_secs(9), true),
+                (now + Duration::from_secs(12), false),
+            ];
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+
+        if !self.wake_refresh_at.is_empty() {
+            let mut ran = false;
+            let mut should_reprogram = false;
+            self.wake_refresh_at.retain(|&(deadline, reprogram)| {
+                if now >= deadline {
+                    ran = true;
+                    should_reprogram |= reprogram;
+                    false
+                } else {
+                    true
+                }
+            });
+            if ran {
+                let snap = self.config.to_snapshot();
+                self.shared = MappedState::open_or_create_writable(SHARED_STATE_PATH, &snap);
+                self.monitor.force_refresh();
+                if should_reprogram {
+                    let ep_id = self.active_speaker_endpoint_id();
+                    let sel = self.config.selected_endpoint_id.clone();
+                    std::thread::spawn(move || {
+                        // Fallback bounce if the SYSTEM wake task didn't already run recently
+                        // (e.g., Modern Standby wake or before Update Engine was clicked).
+                        if !apo_install::wake_recovery_ran_recently()
+                            && let Some(id) = ep_id
+                            && let Err(e) = policy_config::reprogram_speaker_layout(&id)
+                        {
+                            log::warn!("User-session wake speaker bounce failed: {e:#}");
+                        }
+                        meter::poke_audio_endpoint(sel.as_deref());
+                    });
+                }
+            }
+            if let Some(&(next_deadline, _)) = self.wake_refresh_at.first() {
+                let wait = next_deadline.saturating_duration_since(now);
+                ctx.request_repaint_after(wait.max(Duration::from_millis(100)));
             }
         }
     }
@@ -244,6 +352,8 @@ impl eframe::App for SurroundApp {
         if self.shared.is_none() {
             self.push_shared_state();
         }
+
+        self.handle_power_resume(ctx);
 
         // Surface any error written by the elevated installer helper.
         if let Some(err) = apo_install::take_last_install_error() {
@@ -513,7 +623,7 @@ impl SurroundApp {
                 ui.add_space(3.0);
                 ui.label(
                     egui::RichText::new(
-                        "A newer surround51_apo.dll is available. Click Update Engine to activate the latest DSP (bass management, Center Width, 7.1).",
+                        "A newer surround51_apo.dll is available. Click Update Engine to activate the latest DSP and automatic sleep/hibernate wake recovery.",
                     )
                     .font(regular(12.0))
                     .color(TEXT_DIM),
@@ -1254,14 +1364,15 @@ fn apply_ytm_theme(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
-fn style_native_titlebar(cc: &eframe::CreationContext<'_>) {
+fn style_native_titlebar(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     let Ok(handle) = cc.window_handle() else {
-        return;
+        return None;
     };
     let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
+        return None;
     };
-    let hwnd = HWND(win32.hwnd.get() as *mut _);
+    let raw_hwnd = win32.hwnd.get();
+    let hwnd = HWND(raw_hwnd as *mut _);
     let dark: i32 = 1;
     let caption: u32 = 0x000E_0A0C;
     let border: u32 = 0x0024_1B1F;
@@ -1285,4 +1396,5 @@ fn style_native_titlebar(cc: &eframe::CreationContext<'_>) {
             std::mem::size_of_val(&border) as u32,
         );
     }
+    Some(raw_hwnd)
 }

@@ -13,8 +13,9 @@ use anyhow::{Context, Result};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient,
+    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::System::Com::{
@@ -105,6 +106,7 @@ impl LivePeaks {
 pub struct SpeakerMonitor {
     stop: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
+    refresh_requested: Arc<AtomicBool>,
     selected_id: Arc<Mutex<Option<String>>>,
     state: Arc<Mutex<SystemAudioState>>,
     peaks: Arc<LivePeaks>,
@@ -115,24 +117,27 @@ impl SpeakerMonitor {
     pub fn start(initially_visible: bool, initial_selected: Option<String>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let visible = Arc::new(AtomicBool::new(initially_visible));
+        let refresh_requested = Arc::new(AtomicBool::new(false));
         let selected_id = Arc::new(Mutex::new(initial_selected));
         let state = Arc::new(Mutex::new(SystemAudioState::default()));
         let peaks = Arc::new(LivePeaks::default());
 
         let stop_c = Arc::clone(&stop);
         let vis_c = Arc::clone(&visible);
+        let ref_c = Arc::clone(&refresh_requested);
         let sel_c = Arc::clone(&selected_id);
         let state_c = Arc::clone(&state);
         let peaks_c = Arc::clone(&peaks);
 
         let worker = thread::Builder::new()
             .name("surround51-meter".into())
-            .spawn(move || monitor_thread(stop_c, vis_c, sel_c, state_c, peaks_c))
+            .spawn(move || monitor_thread(stop_c, vis_c, ref_c, sel_c, state_c, peaks_c))
             .expect("failed to spawn speaker monitor thread");
 
         Self {
             stop,
             visible,
+            refresh_requested,
             selected_id,
             state,
             peaks,
@@ -142,6 +147,12 @@ impl SpeakerMonitor {
 
     pub fn set_window_visible(&self, is_visible: bool) {
         self.visible.store(is_visible, Ordering::Relaxed);
+    }
+
+    /// Drops cached COM audio meter handles and immediately re-enumerates endpoints
+    /// (used after Sleep / Hibernate wake or `Audiosrv` restart).
+    pub fn force_refresh(&self) {
+        self.refresh_requested.store(true, Ordering::SeqCst);
     }
 
     pub fn set_selected_endpoint(&self, id: Option<String>) {
@@ -169,6 +180,7 @@ impl Drop for SpeakerMonitor {
 fn monitor_thread(
     stop: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
+    refresh_requested: Arc<AtomicBool>,
     selected_id: Arc<Mutex<Option<String>>>,
     state: Arc<Mutex<SystemAudioState>>,
     peaks: Arc<LivePeaks>,
@@ -180,6 +192,11 @@ fn monitor_thread(
 
     while !stop.load(Ordering::Relaxed) {
         let is_vis = visible.load(Ordering::Relaxed);
+        let forced = refresh_requested.swap(false, Ordering::SeqCst);
+        if forced {
+            meter = None;
+            peaks.store([0.0; 8]);
+        }
         let cur_sel = selected_id.lock().unwrap().clone();
         let sel_changed = cur_sel != last_sel;
 
@@ -189,7 +206,7 @@ fn monitor_thread(
             Duration::from_secs(5)
         };
 
-        if sel_changed || last_scan.elapsed() >= scan_interval {
+        if forced || sel_changed || last_scan.elapsed() >= scan_interval {
             last_scan = Instant::now();
             last_sel = cur_sel.clone();
             if let Ok((new_state, active_dev)) = probe_system_audio(cur_sel.as_deref()) {
@@ -361,6 +378,40 @@ fn read_prop(dev: &IMMDevice, key: &windows::Win32::Foundation::PROPERTYKEY) -> 
         let prop = store.GetValue(key).ok()?;
         let s = prop.to_string();
         (!s.is_empty()).then_some(s)
+    }
+}
+
+/// Opens a brief 20 ms silent shared-mode WASAPI stream on the target 5.1/7.1 endpoint
+/// so Windows Audio Engine (`audiodg.exe`) immediately initializes and locks our MFX APO
+/// after sleep/hibernate wake without requiring user elevation.
+pub fn poke_audio_endpoint(requested_id: Option<&str>) {
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    if let Ok((_, Some((_, dev)))) = probe_system_audio(requested_id) {
+        unsafe {
+            if let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None)
+                && let Ok(fmt_ptr) = client.GetMixFormat()
+                && !fmt_ptr.is_null()
+            {
+                let init_ok = client
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200_000, 0, fmt_ptr, None)
+                    .is_ok();
+                CoTaskMemFree(Some(fmt_ptr as *const _));
+                if init_ok
+                    && let Ok(buf_frames) = client.GetBufferSize()
+                    && let Ok(render) = client.GetService::<IAudioRenderClient>()
+                    && render.GetBuffer(buf_frames).is_ok()
+                {
+                    let _ = render.ReleaseBuffer(buf_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                    if client.Start().is_ok() {
+                        thread::sleep(Duration::from_millis(25));
+                        let _ = client.Stop();
+                    }
+                }
+            }
+        }
+    }
+    if com_ok {
+        unsafe { CoUninitialize() };
     }
 }
 

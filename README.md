@@ -57,7 +57,8 @@ Tired of Windows 10 & Windows 11 only playing **2.0 stereo** out of your 5.1 or 
 - **Live 5.1 / 7.1 Visualizer & True Surround Badge** — Real-time per-channel peak bars (`FL, FR, C, LFE, RL/BL, RR/BR, SL, SR`) read directly via Windows Core Audio (`IAudioMeterInformation`), plus a live emerald **True 5.1 / True 7.1** indicator.
 - **Multi-Device & Windows Update Resilience** — Automatically detects if a Windows Feature Update resets `FxProperties` and shows a 1-click **Re-attach** banner; supports hot-plug switching across multiple 5.1/7.1 devices (Realtek HDA, HDMI AVR, USB DAC) while gracefully bypassing 2.0 headphones.
 - **Built-in 1-Click Install, Hot-Swap Update & Clean Uninstall** — Backs up your original `FxProperties` chain, chains cleanly alongside your vendor audio effects, restarts Windows Audio automatically (no reboot needed), and restores 100% factory driver settings anytime via **Uninstall Engine**.
-- **Automatic Windows Startup & System Tray** — Starts silently minimized in the notification area (`--minimized`) when Windows boots, with quick tray toggles for power, upmix mode, and startup.
+- **Sleep & Hibernate Auto-Recovery** — Automatically detects Windows sleep/hibernate wake, re-syncs the audio engine, and bounces the speaker channel configuration (`5.1 → 7.1 → 5.1`, with automatic `2.0` fallback for non-7.1 devices) via standard Windows Core Audio (`IPolicyConfig`) so codecs like Realtek HDAudio re-arm all surround jacks without manual intervention or UAC prompts.
+- **Automatic Windows Startup & System Tray** — Starts silently minimized in the notification area (`--minimized`) when Windows boots: single-click opens the quick menu (power, upmix mode, **Refresh 5.1 Hardware**, startup), double-click opens and focuses the control panel cleanly.
 
 ## Quick Start (Windows x64)
 
@@ -102,6 +103,7 @@ Keep `surround51_apo.dll` beside `surround51.exe` when running the 1-click insta
 | `src/shared.rs` | 128-byte atomic file-backed shared-memory IPC between `Surround51.exe` and `audiodg.exe` |
 | `src/apo_install.rs` | Elevated 1-click installer/uninstaller, hot-swap DLL updater, ACL setup, `FxProperties` backup, and `Audiosrv` reload |
 | `src/meter.rs` | Multi-device Windows Core Audio 5.1/7.1 detector and live 8-channel `IAudioMeterInformation` reader |
+| `src/power.rs` & `src/policy_config.rs` | Sleep/hibernate wake detection (`PowerRegisterSuspendResumeNotification`) and universal `IPolicyConfig` hardware speaker-layout bounce |
 | `src/ui.rs` & `src/tray.rs` | Dark obsidian `egui`/`eframe` control panel, hand-painted toggles/sliders, dynamic 6/8-channel visualizer, and Windows system tray |
 | `src/startup.rs` | Windows logon startup (`HKCU\...\Run`) and single-instance mutex |
 | `build.rs` | Embeds custom multi-size app icon and Windows `VERSIONINFO` properties into both `Surround51.exe` and `surround51_apo.dll` |

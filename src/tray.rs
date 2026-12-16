@@ -1,6 +1,8 @@
 //! Windows system tray icon (ytm-rs crimson palette) and quick context menu.
 
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -8,17 +10,28 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 use crate::config::UpmixMode;
 
+/// Short debounce window to distinguish a single left-click (open quick menu) from a
+/// left double-click (open and focus the main window).
+const SINGLE_CLICK_DELAY: Duration = Duration::from_millis(230);
+/// Ignore the trailing `WM_LBUTTONUP` Windows sends right after `WM_LBUTTONDBLCLK`.
+const DBLCLK_UP_SUPPRESS: Duration = Duration::from_millis(400);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCmd {
+    ShowWindow,
+    ShowMenu,
     ToggleWindow,
     ToggleEnabled,
     SetMode(UpmixMode),
+    RefreshHardware,
     ToggleStartup,
     OpenSoundSettings,
     Quit,
 }
 
 static PENDING: Mutex<Vec<TrayCmd>> = Mutex::new(Vec::new());
+static CLICK_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_DBLCLK: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn push(cmd: TrayCmd, wake: &(dyn Fn() + Send + Sync)) {
     PENDING.lock().unwrap().push(cmd);
@@ -73,27 +86,50 @@ impl TrayController {
     ) -> Result<Self> {
         static HANDLERS: Once = Once::new();
         HANDLERS.call_once(|| {
-            let w1 = wake.clone();
-            TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-                if let TrayIconEvent::Click {
+            let wake_shared: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+            let w_tray = Arc::clone(&wake_shared);
+            TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| match ev {
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    CLICK_GEN.fetch_add(1, Ordering::SeqCst);
+                    *LAST_DBLCLK.lock().unwrap() = Some(Instant::now());
+                    push(TrayCmd::ShowWindow, w_tray.as_ref());
+                }
+                TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
-                } = ev
-                {
-                    push(TrayCmd::ToggleWindow, &w1);
+                } => {
+                    if let Some(t) = *LAST_DBLCLK.lock().unwrap()
+                        && t.elapsed() < DBLCLK_UP_SUPPRESS
+                    {
+                        return;
+                    }
+                    let click_seq = CLICK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                    let w_timer = Arc::clone(&w_tray);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(SINGLE_CLICK_DELAY);
+                        if CLICK_GEN.load(Ordering::SeqCst) == click_seq {
+                            push(TrayCmd::ShowMenu, w_timer.as_ref());
+                        }
+                    });
                 }
+                _ => {}
             }));
 
+            let w_menu = Arc::clone(&wake_shared);
             MenuEvent::set_event_handler(Some(move |ev: MenuEvent| match ev.id.as_ref() {
-                "toggle_window" => push(TrayCmd::ToggleWindow, &wake),
-                "enabled" => push(TrayCmd::ToggleEnabled, &wake),
-                "mode_all" => push(TrayCmd::SetMode(UpmixMode::AllChannelStereo), &wake),
-                "mode_matrix" => push(TrayCmd::SetMode(UpmixMode::SurroundMatrix), &wake),
-                "mode_auto" => push(TrayCmd::SetMode(UpmixMode::Auto), &wake),
-                "startup" => push(TrayCmd::ToggleStartup, &wake),
-                "sound_settings" => push(TrayCmd::OpenSoundSettings, &wake),
-                "quit" => push(TrayCmd::Quit, &wake),
+                "toggle_window" => push(TrayCmd::ToggleWindow, w_menu.as_ref()),
+                "enabled" => push(TrayCmd::ToggleEnabled, w_menu.as_ref()),
+                "mode_all" => push(TrayCmd::SetMode(UpmixMode::AllChannelStereo), w_menu.as_ref()),
+                "mode_matrix" => push(TrayCmd::SetMode(UpmixMode::SurroundMatrix), w_menu.as_ref()),
+                "mode_auto" => push(TrayCmd::SetMode(UpmixMode::Auto), w_menu.as_ref()),
+                "refresh_hw" => push(TrayCmd::RefreshHardware, w_menu.as_ref()),
+                "startup" => push(TrayCmd::ToggleStartup, w_menu.as_ref()),
+                "sound_settings" => push(TrayCmd::OpenSoundSettings, w_menu.as_ref()),
+                "quit" => push(TrayCmd::Quit, w_menu.as_ref()),
                 _ => {}
             }));
         });
@@ -122,6 +158,8 @@ impl TrayController {
             mode == UpmixMode::Auto,
             None,
         );
+        let refresh_hw =
+            MenuItem::with_id("refresh_hw", "Refresh 5.1 Hardware", true, None);
         let startup_item =
             CheckMenuItem::with_id("startup", "Start with Windows", true, startup, None);
         let sound_settings = MenuItem::with_id("sound_settings", "Sound Settings", true, None);
@@ -135,6 +173,7 @@ impl TrayController {
         menu.append(&mode_matrix)?;
         menu.append(&mode_auto)?;
         menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&refresh_hw)?;
         menu.append(&startup_item)?;
         menu.append(&sound_settings)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -145,6 +184,8 @@ impl TrayController {
             .with_icon(icon)
             .with_tooltip(tooltip_text(enabled, mode))
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_menu_on_right_click(true)
             .build()?;
 
         Ok(Self {
@@ -157,6 +198,10 @@ impl TrayController {
             startup_item,
             last_active: enabled,
         })
+    }
+
+    pub fn show_menu(&self) {
+        self.tray.show_menu();
     }
 
     pub fn sync(&mut self, visible: bool, enabled: bool, mode: UpmixMode, startup: bool) {
